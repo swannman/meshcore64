@@ -1,7 +1,8 @@
 name: Build
 
-# This repository only allows local actions, so the workflow uses plain
-# shell steps (git, apt, gh) instead of marketplace actions.
+# This repository allows only GitHub-authored actions, pinned to a full
+# commit SHA. Releases are therefore published with the gh CLI rather
+# than a third-party action.
 
 on:
   push:
@@ -17,12 +18,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the source
-        run: |
-          git init -q .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "${GITHUB_SHA}"
-          git checkout -q FETCH_HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install cc65 and VICE (for c1541)
         run: |
@@ -34,6 +30,13 @@ jobs:
 
       - name: Build program and disk image
         run: make d64
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: meshcore64
+          path: |
+            build/meshcore64.prg
+            build/meshcore64.d64
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
