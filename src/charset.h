@@ -5,34 +5,24 @@
 
 /* Convert PETSCII byte to screen code for direct screen RAM write.
    Works with cc65 string literals (which are already PETSCII). */
-static uint8_t petscii_to_screen(uint8_t c) {
-    if (c < 0x20u) return c + 0x80u;
-    if (c < 0x40u) return c;          /* space, digits, punct */
-    if (c < 0x60u) return c - 0x40u;  /* unshifted letters → $00-$1F (lowercase) */
-    if (c < 0x80u) return c - 0x20u;
-    if (c < 0xA0u) return c + 0x40u;
-    if (c < 0xC0u) return c - 0x40u;
-    return c - 0x80u;                  /* shifted letters → $40-$5F (uppercase) */
-}
+uint8_t petscii_to_screen(uint8_t c);
 
 /* Convert network ASCII byte to PETSCII for internal storage.
-   After this, petscii_to_screen() can be used for display.
-   IMPORTANT: cc65 char literals are PETSCII, not ASCII.
-   Must use hex constants for ASCII range checks. */
-static uint8_t ascii_to_petscii(uint8_t c) {
-    if (c >= 0x61u && c <= 0x7Au) return c - 0x20u;           /* ASCII a-z → PETSCII 0x41-0x5A */
-    if (c >= 0x41u && c <= 0x5Au) return (uint8_t)(c + 0x80u); /* ASCII A-Z → PETSCII 0xC1-0xDA */
-    if (c >= 0x20u && c <= 0x5Fu) return c;                    /* space, digits, punct, @, []\^_ */
-    return 0;  /* 0 = skip (control chars and unmapped) */
-}
+   Returns 0 for bytes with no sensible PETSCII equivalent. */
+uint8_t ascii_to_petscii(uint8_t c);
 
-/* Convert PETSCII keystroke/literal to ASCII for network transmission.
-   Note: cc65 '\r' is 0x0A (PETSCII CR), must convert to ASCII 0x0D. */
-static uint8_t petscii_to_ascii(uint8_t c) {
-    if (c == 0x0Au) return 0x0Du;                      /* cc65 CR → ASCII CR */
-    if (c >= 0xC1u && c <= 0xDAu) return c - 0x80u;   /* shifted → A-Z */
-    if (c >= 0x41u && c <= 0x5Au) return c + 0x20u;    /* unshifted → a-z */
-    return c;
-}
+/* Convert PETSCII keystroke/literal to ASCII for network transmission. */
+uint8_t petscii_to_ascii(uint8_t c);
+
+/* Copy up to maxlen bytes of network text (ASCII/UTF-8, stops at NUL) into
+   a NUL-terminated PETSCII string. Each non-ASCII (UTF-8) character becomes
+   a single '?', control characters become spaces. dst needs maxlen+1 bytes. */
+void ascii_to_petscii_str(char *dst, const uint8_t *src, uint8_t maxlen);
+
+/* Word wrap: how many of the len characters at p fit on a line of avail
+   cells. Breaks at the last space that fits (the caller skips that space),
+   or mid-word if there is none. Works on PETSCII, ASCII and screen codes,
+   which all use 0x20 for space. Returns len if everything fits. */
+uint8_t wrap_len(const uint8_t *p, uint8_t len, uint8_t avail);
 
 #endif

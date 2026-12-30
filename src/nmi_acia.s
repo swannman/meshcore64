@@ -18,13 +18,16 @@
         .export _nmi_rx_buf
         .export _nmi_rx_head
         .export _nmi_rx_tail
+        .export _nmi_rx_overflow
 
         .segment "BSS"
 
-_nmi_rx_buf:    .res 256        ; Ring buffer (256 bytes, wraps naturally)
-_nmi_rx_head:   .res 1          ; Write position (updated by NMI handler)
-_nmi_rx_tail:   .res 1          ; Read position (updated by main code)
-old_nmi:        .res 2          ; Saved old NMI vector (lo, hi)
+_nmi_rx_buf:      .res 256      ; Ring buffer (256 bytes, wraps naturally)
+_nmi_rx_head:     .res 1        ; Write position (updated by NMI handler)
+_nmi_rx_tail:     .res 1        ; Read position (updated by main code)
+_nmi_rx_overflow: .res 1        ; Set to 1 when a byte was dropped (buffer full)
+old_nmi:          .res 2        ; Saved old NMI vector (lo, hi)
+hooked:           .res 1        ; Non-zero once our handler is installed
 
         .segment "CODE"
 
@@ -40,14 +43,15 @@ NMINV       = $0318
 ;---------------------------------------------------------------
 ; void nmi_rx_init(void)
 ;
-; Initialize the ring buffer, save old NMI vector, install our
-; handler, and enable ACIA RX interrupts (NMI mode).
+; Reset the ring buffer, install our NMI handler (first call only)
+; and enable ACIA RX interrupts.  Safe to call on every reconnect.
 ;---------------------------------------------------------------
 _nmi_rx_init:
-        ; Clear ring buffer pointers
+        ; Clear ring buffer state
         lda     #0
         sta     _nmi_rx_head
         sta     _nmi_rx_tail
+        sta     _nmi_rx_overflow
 
         ; Drain any pending ACIA byte
         lda     ACIA_STATUS
@@ -56,8 +60,12 @@ _nmi_rx_init:
         lda     ACIA_DATA       ; Discard
 @no_drain:
 
-        ; Save old NMI vector and install ours
-        ; (SEI not strictly needed for NMI hookup, but keeps things clean)
+        ; Install the handler exactly once.  Saving the vector again on a
+        ; later call would make old_nmi point at our own handler, and a
+        ; non-ACIA NMI (RESTORE key) would then chain to itself forever.
+        lda     hooked
+        bne     @installed
+
         sei
         lda     NMINV
         sta     old_nmi
@@ -68,15 +76,40 @@ _nmi_rx_init:
         sta     NMINV
         lda     #>nmi_handler
         sta     NMINV+1
+        cli
+
+        lda     #1
+        sta     hooked
+@installed:
 
         ; Enable ACIA RX interrupt:
         ; Command register: DTR active, RX IRQ enabled (bit1=0), TX no IRQ + RTS low
         ; Value $09 = 0000_1001: DTR on, RX int enabled, TX bits=10 (no IRQ, RTS low)
         lda     #$09
         sta     ACIA_CMD
-
-        cli
         rts
+
+;---------------------------------------------------------------
+; Store the byte in A into the ring buffer.  If the buffer is full
+; the byte is dropped and the overflow flag is set, rather than
+; silently wrapping over 256 unread bytes.
+;---------------------------------------------------------------
+.macro  store_byte
+        .local  @full, @stored
+        ldx     _nmi_rx_head
+        inx                     ; Wraps at 256 (8-bit X)
+        cpx     _nmi_rx_tail
+        beq     @full
+        dex
+        sta     _nmi_rx_buf,x
+        inx
+        stx     _nmi_rx_head
+        jmp     @stored
+@full:
+        lda     #1
+        sta     _nmi_rx_overflow
+@stored:
+.endmacro
 
 ;---------------------------------------------------------------
 ; NMI handler
@@ -103,20 +136,14 @@ nmi_handler:
 
         ; ACIA has a byte — buffer it
         lda     ACIA_DATA       ; Read byte (clears RDRF, re-arms NMI)
-        ldx     _nmi_rx_head
-        sta     _nmi_rx_buf,x
-        inx                     ; Wraps at 256 (8-bit X)
-        stx     _nmi_rx_head
+        store_byte
 
         ; Check again — might have another byte (burst mode)
         lda     ACIA_STATUS
         and     #ACIA_RDRF
         beq     @done
         lda     ACIA_DATA
-        ldx     _nmi_rx_head
-        sta     _nmi_rx_buf,x
-        inx
-        stx     _nmi_rx_head
+        store_byte
 
 @done:
         ; Restore registers and return from NMI

@@ -21,5 +21,8 @@ build/
 # Claude Code
 .claude/
 
+# Python
+__pycache__/
+
 # macOS
 .DS_Store

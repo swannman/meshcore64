@@ -5,9 +5,10 @@
 
 static char buf[INPUT_MAX_LEN + 1];
 static uint8_t pos;  /* cursor / length */
+static uint8_t limit = INPUT_MAX_LEN;
 static const char *mention;  /* current @-mention name, or NULL */
 
-static void redraw(void) {
+void input_redraw(void) {
     screen_input_draw(buf, pos, mention);
 }
 
@@ -15,60 +16,48 @@ void input_init(void) {
     buf[0] = '\0';
     pos = 0;
     mention = 0;
-    redraw();
+    input_redraw();
 }
 
 uint8_t input_poll(void) {
-    char c;
+    uint8_t c;
 
     if (!kbhit()) return INPUT_NONE;
 
-    c = cgetc();
+    c = (uint8_t)cgetc();
 
     switch (c) {
-        case 0x0D:  /* RETURN */
-            return INPUT_SUBMIT;
+        case KEY_RETURN: return INPUT_SUBMIT;
+        case KEY_F1:     return INPUT_NEXT_CH;
+        case KEY_F3:     return INPUT_PREV_CH;
+        case KEY_F2:     return INPUT_SETTINGS;
+        case KEY_F5:     return INPUT_NEXT_CONTACT;
+        case KEY_F7:     return INPUT_PREV_CONTACT;
+        case KEY_F4:     return INPUT_PAGE_UP;
+        case KEY_F6:     return INPUT_PAGE_DOWN;
+        case KEY_F8:     return INPUT_NEXT_UNREAD;
+        case KEY_UP:     return INPUT_UP;
+        case KEY_DOWN:   return INPUT_DOWN;
 
-        case 0x14:  /* DEL (backspace) */
+        case KEY_DEL:
             if (pos > 0) {
                 --pos;
                 buf[pos] = '\0';
-                redraw();
+                input_redraw();
             }
             return INPUT_NONE;
-
-        case 0x85:  /* F1 */
-            return INPUT_NEXT_CH;
-
-        case 0x86:  /* F3 */
-            return INPUT_PREV_CH;
-
-        case 0x89:  /* F2 */
-            return INPUT_SETTINGS;
-
-        case 0x87:  /* F5 */
-            return INPUT_NEXT_CONTACT;
-
-        case 0x88:  /* F7 */
-            return INPUT_PREV_CONTACT;
-
-        case 0x91u:  /* Cursor UP */
-            return INPUT_UP;
-
-        case 0x11:  /* Cursor DOWN */
-            return INPUT_DOWN;
 
         default:
             /* Store printable PETSCII characters directly.
                Unshifted letters: $41-$5A, shifted: $C1-$DA,
-               space/punct/digits: $20-$3F */
-            if (pos < INPUT_MAX_LEN &&
-                ((c >= 0x20 && c <= 0x5A) ||
-                 (c >= 0xC1u && c <= 0xDAu))) {
-                buf[pos] = c;
+               space/punct/digits: $20-$3F, brackets: $5B/$5D */
+            if (pos < limit &&
+                ((c >= 0x20 && c <= 0x5B) || c == 0x5D ||
+                 (c >= 0xC1 && c <= 0xDA))) {
+                buf[pos] = (char)c;
                 ++pos;
                 buf[pos] = '\0';
-                redraw();
+                input_redraw();
             }
             return INPUT_NONE;
     }
@@ -82,12 +71,16 @@ void input_clear(void) {
     buf[0] = '\0';
     pos = 0;
     mention = 0;
-    redraw();
+    input_redraw();
+}
+
+void input_set_limit(uint8_t new_limit) {
+    limit = new_limit < INPUT_MAX_LEN ? new_limit : INPUT_MAX_LEN;
 }
 
 void input_set_mention(const char *name) {
     mention = name;
-    redraw();
+    input_redraw();
 }
 
 const char *input_mention(void) {

@@ -1,6 +1,6 @@
 #include <string.h>
-#include <time.h>
 #include <conio.h>
+#include <c64.h>
 #include "screen.h"
 #include "serial.h"
 #include "meshcore.h"
@@ -8,21 +8,35 @@
 #include "config.h"
 #include "charset.h"
 
-/* Default connection target (fallback if no config) */
+/* Address offered on first launch (edit it on the setup screen) */
 #define DEFAULT_HOST "192.168.2.145:5000"
 
-/* Polling interval in clock ticks (3 seconds = 3 * 60 on PAL) */
-#define POLL_INTERVAL (3 * CLK_TCK)
+/* Channel shown after connecting, if the radio has it */
+#define DEFAULT_CHANNEL "#c64"
 
-/* Colors for sent message states */
-#define COL_PENDING   7   /* yellow - sent to radio */
-#define COL_CONFIRMED 5   /* green - delivery confirmed */
+/* How often to ask the radio for messages even without a push */
+#define POLL_INTERVAL (3u * SERIAL_TICKS_PER_SEC)
+
+/* Colors */
+#define COL_WHITE       1
+#define COL_GREEN       5
+#define COL_YELLOW      7
+#define COL_LIGHT_RED  10
+#define COL_LIGHT_BLUE 14
+#define COL_LIGHT_GRAY 15
+
+#define COL_PENDING   COL_YELLOW      /* sent to radio */
+#define COL_CONFIRMED COL_GREEN       /* delivery confirmed */
+#define COL_FAILED    COL_LIGHT_RED   /* not sent, or never confirmed */
 
 static char host_buf[CONFIG_MAX_HOST];
 static char companion_name[20];
 static uint8_t current_ch;
 static uint8_t current_contact;
-static uint8_t dm_mode;   /* 0 = channel mode, 1 = DM mode */
+static uint8_t dm_mode;        /* 0 = channel mode, 1 = DM mode */
+static uint8_t shown_unread;   /* unread count currently in the status bar */
+static uint8_t got_message;    /* a message arrived since the last beep */
+static uint8_t link_down;      /* connection lost, reconnect in progress */
 
 /* ---- @-mention cycling ---- */
 
@@ -42,205 +56,20 @@ static void mention_add(uint8_t ch, const char *name) {
     uint8_t i;
     if (!name || !*name || ch >= MAX_CHANNELS) return;
     if (strcmp(name, companion_name) == 0) return;
-    if (strcmp(name, "Me") == 0) return;
     ml = &ch_mentions[ch];
     for (i = 0; i < ml->count; ++i) {
         if (strcmp(ml->names[i], name) == 0) return;
     }
     if (ml->count < MAX_MENTIONS) {
-        strncpy(ml->names[ml->count], name, CONTACT_NAME_LEN);
-        ml->names[ml->count][CONTACT_NAME_LEN] = '\0';
+        strcpy(ml->names[ml->count], name);
         ++ml->count;
     }
 }
 
-static void mention_cycle(int8_t dir) {
-    mention_list_t *ml = &ch_mentions[current_ch];
-    uint8_t total = ml->count + 1;  /* +1 for "no mention" */
-    mention_sel = (mention_sel + total + dir) % total;
-    if (mention_sel == 0) {
-        input_set_mention(0);
-    } else {
-        input_set_mention(ml->names[mention_sel - 1]);
-    }
-}
+/* ---- Conversation selection ---- */
 
-/* ---- Pending message tracking ---- */
-
-#define MAX_PENDING 4
-
-typedef struct {
-    uint8_t active;
-    uint8_t ch;
-    uint8_t ack_code[4];
-    uint8_t is_dm;
-} pending_msg_t;
-
-static pending_msg_t pending[MAX_PENDING];
-static uint8_t pending_idx;
-
-static void pending_add(uint8_t ch,
-                        uint8_t is_dm, const uint8_t *ack_code) {
-    pending_msg_t *p = &pending[pending_idx];
-    p->active = 1;
-    p->ch = ch;
-    p->is_dm = is_dm;
-    if (ack_code) {
-        memcpy(p->ack_code, ack_code, 4);
-    } else {
-        memset(p->ack_code, 0, 4);
-    }
-    pending_idx = (pending_idx + 1) % MAX_PENDING;
-}
-
-static void pending_confirm_ack(const uint8_t *ack_code) {
-    uint8_t i, idx, match_idx;
-    uint8_t skip;
-
-    /* Find the pending entry matching this ack_code */
-    match_idx = 0xFF;
-    for (i = 0; i < MAX_PENDING; ++i) {
-        if (pending[i].active && pending[i].is_dm &&
-            memcmp(pending[i].ack_code, ack_code, 4) == 0) {
-            match_idx = i;
-            break;
-        }
-    }
-    if (match_idx == 0xFF) return;
-
-    /* Count how many older active DM entries for the same channel
-       appear before this one in the ring buffer (oldest-first order) */
-    skip = 0;
-    for (i = 0; i < MAX_PENDING; ++i) {
-        idx = (pending_idx + i) % MAX_PENDING;
-        if (idx == match_idx) break;  /* reached our entry */
-        if (pending[idx].active && pending[idx].is_dm &&
-            pending[idx].ch == pending[match_idx].ch) {
-            ++skip;
-        }
-    }
-
-    screen_confirm_line(pending[match_idx].ch, skip,
-                        COL_PENDING, COL_CONFIRMED);
-    pending[match_idx].active = 0;
-}
-
-/* ---- Setup screen ---- */
-
-/* Draw the setup screen UI.
-   Returns: 0 = RETURN (confirmed), or INPUT_NEXT_CH/INPUT_PREV_CH/
-   INPUT_NEXT_CONTACT/INPUT_PREV_CONTACT if user pressed a nav key. */
-static uint8_t show_setup_screen(char *buf, uint8_t allow_cancel) {
-    uint8_t pos;
-    uint8_t *sp;
-    uint8_t *cp;
-    uint8_t i;
-    char c;
-
-    clrscr();
-
-    /* Title bar (row 0, reverse video dark blue) */
-    sp = (uint8_t *)0x0400;
-    cp = (uint8_t *)0xD800;
-    for (i = 0; i < 40; ++i) {
-        sp[i] = 0xA0;  /* reverse space */
-        cp[i] = 6;     /* dark blue */
-    }
-    /* "MeshCore64" at col 1 */
-    {
-        static const char title[] = "MeshCore64";
-        const char *t = title;
-        i = 1;
-        while (*t) {
-            sp[i] = petscii_to_screen((uint8_t)*t) | 0x80;
-            ++t;
-            ++i;
-        }
-    }
-
-    /* "Companion address:" at row 2 */
-    gotoxy(0, 3);
-    textcolor(15);  /* light gray */
-    cputs("Companion address:");
-
-    /* Hint text */
-    gotoxy(0, 6);
-    textcolor(7);  /* yellow */
-    if (allow_cancel) {
-        cputs("RETURN to reconnect");
-        gotoxy(0, 8);
-        textcolor(15);
-        cputs("F1/F3 channels  F5/F7 contacts");
-    } else {
-        cputs("RETURN to connect");
-    }
-
-    pos = (uint8_t)strlen(buf);
-
-    while (1) {
-        /* Draw input line at row 4 */
-        sp = (uint8_t *)0x0400 + 4 * 40;
-        cp = (uint8_t *)0xD800 + 4 * 40;
-        memset(sp, 0x20, 40);
-        memset(cp, 1, 40);  /* white */
-
-        /* "> " prompt */
-        sp[0] = petscii_to_screen('>');
-        cp[0] = 7;  /* yellow */
-        sp[1] = 0x20;
-
-        /* Buffer text */
-        for (i = 0; i < pos && i < 37; ++i) {
-            sp[2 + i] = petscii_to_screen((uint8_t)buf[i]);
-        }
-
-        /* Cursor */
-        if (2 + pos < 40) {
-            sp[2 + pos] |= 0x80;
-        }
-
-        c = cgetc();
-
-        if (c == 0x0D) {  /* RETURN */
-            buf[pos] = '\0';
-            return 0;
-        }
-
-        if (c == 0x14 && pos > 0) {  /* DEL */
-            --pos;
-            buf[pos] = '\0';
-            continue;
-        }
-
-        /* Nav keys — cancel if allowed */
-        if (allow_cancel) {
-            if (c == (char)0x85) return INPUT_NEXT_CH;
-            if (c == (char)0x86) return INPUT_PREV_CH;
-            if (c == (char)0x87) return INPUT_NEXT_CONTACT;
-            if (c == (char)0x88) return INPUT_PREV_CONTACT;
-        }
-
-        /* Printable characters (digits, letters, punct for IP:port) */
-        if (pos < CONFIG_MAX_HOST - 1 &&
-            c >= 0x20 && c <= 0x7A) {
-            buf[pos] = c;
-            ++pos;
-            buf[pos] = '\0';
-        }
-    }
-}
-
-/* ---- Helpers ---- */
-
-static uint8_t find_channel(const char *name) {
-    uint8_t i;
-    for (i = 0; i < mesh_num_channels; ++i) {
-        if (mesh_channels[i].valid &&
-            strcmp(mesh_channels[i].name, name) == 0) {
-            return i;
-        }
-    }
-    return 0;
+static uint8_t current_conv(void) {
+    return dm_mode ? CONV_DM_BASE + current_contact : current_ch;
 }
 
 static const char *current_channel_name(void) {
@@ -250,94 +79,355 @@ static const char *current_channel_name(void) {
     return "---";
 }
 
-static void next_channel(void) {
-    uint8_t i;
-    for (i = 1; i <= mesh_num_channels; ++i) {
-        uint8_t idx = (current_ch + i) % mesh_num_channels;
-        if (mesh_channels[idx].valid) {
-            current_ch = idx;
-            return;
-        }
-    }
-}
-
-static void prev_channel(void) {
-    uint8_t i;
-    for (i = 1; i <= mesh_num_channels; ++i) {
-        uint8_t idx = (current_ch + mesh_num_channels - i) % mesh_num_channels;
-        if (mesh_channels[idx].valid) {
-            current_ch = idx;
-            return;
-        }
-    }
-}
-
-/* Map contact index to its DM screen buffer index.
-   Contacts beyond MAX_DM_BUFFERS share the last buffer. */
-static uint8_t dm_buf_for(uint8_t contact_idx) {
-    if (contact_idx < MAX_DM_BUFFERS) {
-        return DM_BUFFER_BASE + contact_idx;
-    }
-    return DM_BUFFER_BASE + MAX_DM_BUFFERS - 1;
-}
-
-/* Find contact index by sender name. Returns 0xFF if not found. */
-static uint8_t find_contact_by_name(const char *name) {
-    uint8_t i;
-    for (i = 0; i < mesh_num_contacts; ++i) {
-        if (strcmp(mesh_contacts[i].name, name) == 0) {
-            return i;
-        }
-    }
-    return 0xFF;
-}
-
 static void update_status(void) {
-    if (dm_mode && mesh_num_contacts > 0) {
+    shown_unread = screen_unread_count();
+    if (dm_mode) {
         screen_status(companion_name,
-                      mesh_contacts[current_contact].name, 1);
+                      mesh_contacts[current_contact].name, 1, shown_unread);
     } else {
-        screen_status(companion_name, current_channel_name(), 0);
+        screen_status(companion_name, current_channel_name(), 0, shown_unread);
     }
 }
 
-static void drain_messages(void) {
-    mesh_msg_t msg;
-    uint8_t got;
+/* Tell the input line how much may be typed here. Channel messages
+   share the radio's text limit with our name and any @-mention. */
+static void update_input_limit(void) {
+    uint8_t limit;
+    const char *m = input_mention();
 
-    do {
-        got = mesh_poll(&msg);
-        if (got) {
-            if (msg.is_channel) {
-                /* Track sender for @-mention cycling.
-                   Channel msgs have sender embedded as "name: text". */
-                if (msg.channel_idx < MAX_CHANNELS) {
-                    const char *colon = strchr(msg.text, ':');
-                    if (colon && (colon - msg.text) < CONTACT_NAME_LEN) {
-                        char sname[CONTACT_NAME_LEN + 1];
-                        uint8_t slen = (uint8_t)(colon - msg.text);
-                        memcpy(sname, msg.text, slen);
-                        sname[slen] = '\0';
-                        mention_add(msg.channel_idx, sname);
-                    }
-                }
-                screen_add_message_ch(msg.channel_idx, msg.sender, msg.text,
-                                      14, 15);
-            } else {
-                uint8_t ci = find_contact_by_name(msg.sender);
-                screen_add_message_ch(dm_buf_for(ci != 0xFF ? ci : 0),
-                                      msg.sender, msg.text, 14, 15);
-            }
+    if (dm_mode) {
+        limit = MAX_DM_TEXT;
+    } else {
+        limit = mesh_max_channel_text();
+        if (m) limit -= (uint8_t)strlen(m) + 4;   /* "@[" + name + "] " */
+    }
+    input_set_limit(limit);
+}
+
+static void set_mention(const char *name) {
+    input_set_mention(name);
+    update_input_limit();
+}
+
+static void mention_cycle(int8_t dir) {
+    mention_list_t *ml = &ch_mentions[current_ch];
+    uint8_t total = ml->count + 1;  /* +1 for "no mention" */
+    mention_sel = (mention_sel + total + dir) % total;
+    set_mention(mention_sel ? ml->names[mention_sel - 1] : 0);
+}
+
+/* Display the conversation selected by dm_mode/current_ch/current_contact */
+static void show_conversation(void) {
+    mention_sel = 0;
+    set_mention(0);
+    screen_set_channel(current_conv());
+    update_status();
+}
+
+/* Step to the next (dir = 1) or previous (dir = -1) valid channel */
+static void step_channel(int8_t dir) {
+    uint8_t i, idx;
+
+    dm_mode = 0;
+    if (mesh_num_channels == 0) return;
+    idx = current_ch;
+    for (i = 0; i < mesh_num_channels; ++i) {
+        idx = (idx + mesh_num_channels + dir) % mesh_num_channels;
+        if (mesh_channels[idx].valid) {
+            current_ch = idx;
+            return;
         }
-    } while (got);
+    }
+}
+
+/* Step to the next or previous contact and switch to DM mode */
+static void step_contact(int8_t dir) {
+    if (mesh_num_contacts == 0) return;
+    current_contact = (current_contact + mesh_num_contacts + dir)
+                      % mesh_num_contacts;
+    dm_mode = 1;
+}
+
+/* Apply a navigation action. Returns 1 if it was one. */
+static uint8_t navigate(uint8_t action) {
+    switch (action) {
+        case INPUT_NEXT_CH:      step_channel(1);  break;
+        case INPUT_PREV_CH:      step_channel(-1); break;
+        case INPUT_NEXT_CONTACT: step_contact(1);  break;
+        case INPUT_PREV_CONTACT: step_contact(-1); break;
+        default: return 0;
+    }
+    return 1;
+}
+
+/* Jump to the next conversation with unread messages, if any */
+static void next_unread(void) {
+    uint8_t i, conv;
+
+    for (i = 1; i < MAX_CONVS; ++i) {
+        conv = (current_conv() + i) % MAX_CONVS;
+        if (!screen_unread(conv)) continue;
+        if (conv < CONV_DM_BASE) {
+            current_ch = conv;
+            dm_mode = 0;
+        } else {
+            current_contact = conv - CONV_DM_BASE;
+            dm_mode = 1;
+        }
+        show_conversation();
+        return;
+    }
+}
+
+static uint8_t find_channel(const char *name) {
+    uint8_t i;
+    uint8_t first_valid = 0xFF;
+
+    for (i = 0; i < mesh_num_channels; ++i) {
+        if (!mesh_channels[i].valid) continue;
+        if (strcmp(mesh_channels[i].name, name) == 0) return i;
+        if (first_valid == 0xFF) first_valid = i;
+    }
+    return first_valid != 0xFF ? first_valid : 0;
+}
+
+/* ---- Incoming messages ---- */
+
+/* Called by the protocol layer for every received message */
+void mesh_on_message(const mesh_msg_t *msg) {
+    const char *colon;
+    char sname[CONTACT_NAME_LEN + 1];
+    uint8_t slen;
+    uint8_t conv;
+
+    if (msg->is_channel) {
+        if (msg->channel_idx >= MAX_CHANNELS) return;
+        conv = msg->channel_idx;
+
+        /* Track sender for @-mention cycling.
+           Channel msgs have sender embedded as "name: text". */
+        colon = strchr(msg->text, ':');
+        if (colon && (colon - msg->text) <= CONTACT_NAME_LEN) {
+            slen = (uint8_t)(colon - msg->text);
+            memcpy(sname, msg->text, slen);
+            sname[slen] = '\0';
+            mention_add(conv, sname);
+        }
+    } else {
+        conv = CONV_DM_BASE + msg->contact_idx;
+        if (msg->new_contact) {
+            /* The slot may have belonged to someone else before */
+            screen_clear_conv(conv);
+        }
+    }
+
+    screen_add_message_ch(conv, msg->sender, msg->text,
+                          COL_LIGHT_BLUE, COL_LIGHT_GRAY);
+    got_message = 1;
+}
+
+/* Short "ding" on SID voice 1. The envelope decays to silence by
+   itself, so nothing has to switch it off later. */
+static void beep(void) {
+    SID.v1.ctrl = 0x10;        /* gate off: restart the envelope */
+    SID.v1.freq = 0x2E00;
+    SID.v1.ad   = 0x07;        /* instant attack, ~240ms decay */
+    SID.v1.sr   = 0x00;
+    SID.amp     = 0x0F;
+    SID.v1.ctrl = 0x11;        /* triangle, gate on */
+}
+
+/* ---- Pending (unconfirmed) direct messages ---- */
+
+#define MAX_PENDING 8
+
+#define PENDING_FREE     0
+#define PENDING_WAITING  1
+#define PENDING_EXPIRED  2   /* shown as failed, but a late ack still counts */
+
+typedef struct {
+    uint8_t  state;
+    uint8_t  msg_id;        /* from screen_add_message_ch */
+    uint8_t  ack_code[4];
+    uint16_t sent_at;
+    uint16_t timeout;
+} pending_msg_t;
+
+static pending_msg_t pending[MAX_PENDING];
+static uint8_t pending_idx;
+
+static void pending_add(uint8_t msg_id, const uint8_t *ack_code,
+                        uint16_t timeout) {
+    pending_msg_t *p = &pending[pending_idx];
+    p->state = PENDING_WAITING;
+    p->msg_id = msg_id;
+    memcpy(p->ack_code, ack_code, 4);
+    p->sent_at = serial_ticks();
+    p->timeout = timeout;
+    pending_idx = (pending_idx + 1) % MAX_PENDING;
+}
+
+static void pending_confirm_ack(const uint8_t *ack_code) {
+    uint8_t i;
+    for (i = 0; i < MAX_PENDING; ++i) {
+        if (pending[i].state != PENDING_FREE &&
+            memcmp(pending[i].ack_code, ack_code, 4) == 0) {
+            screen_set_name_color(pending[i].msg_id, COL_CONFIRMED);
+            pending[i].state = PENDING_FREE;
+            return;
+        }
+    }
+}
+
+/* Mark messages whose delivery estimate has passed without an ack */
+static void pending_check_timeouts(void) {
+    uint8_t i;
+    uint16_t now = serial_ticks();
+    for (i = 0; i < MAX_PENDING; ++i) {
+        if (pending[i].state == PENDING_WAITING &&
+            (uint16_t)(now - pending[i].sent_at) >= pending[i].timeout) {
+            screen_set_name_color(pending[i].msg_id, COL_FAILED);
+            pending[i].state = PENDING_EXPIRED;
+        }
+    }
+}
+
+/* ---- Sending ---- */
+
+static void submit(void) {
+    static char send_buf[MSG_TEXT_LEN + 1];
+    const char *text = input_buf();
+    const char *m = input_mention();
+    uint8_t ack_code[4];
+    uint16_t timeout;
+    uint8_t result, id;
+
+    if (!*text) return;
+
+    if (dm_mode) {
+        result = mesh_send_dm(current_contact, text, ack_code, &timeout);
+    } else {
+        if (m) {
+            /* Prepend @[name] */
+            strcpy(send_buf, "@[");
+            strcat(send_buf, m);     /* at most CONTACT_NAME_LEN */
+            strcat(send_buf, "] ");
+            strncat(send_buf, text, MSG_TEXT_LEN - strlen(send_buf));
+            text = send_buf;
+        }
+        result = mesh_send(current_ch, text);
+    }
+
+    screen_set_channel(current_conv());   /* jump back to the newest messages */
+    id = screen_add_message_ch(current_conv(), "Me", text,
+                               result == MESH_SEND_FAIL ? COL_FAILED : COL_PENDING,
+                               COL_WHITE);
+    if (result == MESH_SEND_ACK) {
+        pending_add(id, ack_code, timeout);
+    }
+
+    input_clear();
+    mention_sel = 0;
+    update_input_limit();
+}
+
+/* ---- Setup screen ---- */
+
+/* Draw the setup screen UI.
+   Returns: 0 = RETURN (confirmed), or INPUT_NEXT_CH/INPUT_PREV_CH/
+   INPUT_NEXT_CONTACT/INPUT_PREV_CONTACT if user pressed a nav key. */
+static uint8_t show_setup_screen(char *buf, uint8_t allow_cancel) {
+    uint8_t pos;
+    uint8_t c;
+
+    clrscr();
+    screen_status("MeshCore64", "Setup", 0, 0);
+    memset((uint8_t *)0x0400 + 33, 0xA0, 7);   /* no nav hint on this screen */
+
+    gotoxy(0, 3);
+    textcolor(COL_LIGHT_GRAY);
+    cputs("Companion address:");
+
+    /* Hint text */
+    gotoxy(0, 6);
+    textcolor(COL_YELLOW);
+    if (allow_cancel) {
+        cputs("RETURN to reconnect");
+        gotoxy(0, 8);
+        textcolor(COL_LIGHT_GRAY);
+        cputs("F1/F3 channels  F5/F7 contacts");
+    } else {
+        cputs("RETURN to connect");
+    }
+
+    pos = (uint8_t)strlen(buf);
+
+    while (1) {
+        /* Input line at row 4 */
+        gotoxy(0, 4);
+        textcolor(COL_YELLOW);
+        cputs("> ");
+        textcolor(COL_WHITE);
+        cputs(buf);
+        revers(1);
+        cputc(' ');     /* cursor */
+        revers(0);
+        cputc(' ');     /* erase the old cursor after a DEL */
+
+        c = (uint8_t)cgetc();
+
+        if (c == KEY_RETURN) {
+            return 0;
+        }
+
+        if (c == KEY_DEL) {
+            if (pos > 0) buf[--pos] = '\0';
+            continue;
+        }
+
+        /* Nav keys — cancel if allowed */
+        if (allow_cancel) {
+            if (c == KEY_F1) return INPUT_NEXT_CH;
+            if (c == KEY_F3) return INPUT_PREV_CH;
+            if (c == KEY_F5) return INPUT_NEXT_CONTACT;
+            if (c == KEY_F7) return INPUT_PREV_CONTACT;
+        }
+
+        /* Printable characters (digits, letters, punct for IP:port) */
+        if (pos < CONFIG_MAX_HOST - 1 &&
+            c >= 0x20 && c <= 0x5A) {
+            buf[pos] = (char)c;
+            ++pos;
+            buf[pos] = '\0';
+        }
+    }
+}
+
+/* Ask for the companion address and save it if it changed */
+static uint8_t edit_host(uint8_t allow_cancel) {
+    static char old_host[CONFIG_MAX_HOST];
+    uint8_t result;
+
+    strcpy(old_host, host_buf);
+    result = show_setup_screen(host_buf, allow_cancel);
+
+    if (result != 0) {
+        strcpy(host_buf, old_host);   /* cancelled: drop the edits */
+    } else if (strcmp(old_host, host_buf) != 0) {
+        /* Disk I/O and serial NMIs don't mix: stop receiving first */
+        serial_stop_nmi();
+        config_save(host_buf);
+    }
+    return result;
 }
 
 /* ---- Connect sequence ---- */
 
 static uint8_t do_connect(void) {
     screen_init();
-    screen_init_channel_bufs();
-    screen_status("MeshCore64", "Connecting...", 0);
+    screen_reset_log();
+    screen_set_channel(0);
+    screen_status("MeshCore64", "Connecting...", 0, 0);
     screen_system_msg("Initializing serial...");
 
     if (!serial_init()) {
@@ -351,7 +441,8 @@ static uint8_t do_connect(void) {
 
     if (!mesh_connect(host_buf, companion_name)) {
         screen_system_msg("CONNECTION FAILED!");
-        screen_system_msg("Check host & tcpser.");
+        screen_system_msg("Check the address and modem.");
+        screen_system_msg("Press any key.");
         return 0;
     }
 
@@ -364,33 +455,44 @@ static uint8_t do_connect(void) {
 
     screen_set_my_name(companion_name);
 
-    current_ch = find_channel("#c64");
+    current_ch = find_channel(DEFAULT_CHANNEL);
     current_contact = 0;
     dm_mode = 0;
+    link_down = 0;
     pending_idx = 0;
     memset(pending, 0, sizeof(pending));
     memset(ch_mentions, 0, sizeof(ch_mentions));
-    mention_sel = 0;
 
-    screen_init_channel_bufs();
-    screen_set_channel(current_ch);
-    update_status();
-
+    screen_reset_log();
     input_init();
-    drain_messages();
+    show_conversation();
+    screen_refresh();
+
+    /* Fetch whatever queued up while we were away (no beep for these) */
+    while (mesh_sync() == MESH_SYNC_BATCH) {
+        screen_refresh();
+    }
+    got_message = 0;
+    update_status();
+    screen_refresh();
 
     return 1;
+}
+
+/* Connect, going back to the setup screen after each failure */
+static void connect_until_ok(void) {
+    while (!do_connect()) {
+        cgetc();
+        edit_host(0);
+    }
 }
 
 /* ---- Main ---- */
 
 int main(void) {
-    clock_t last_poll;
+    uint16_t last_poll;
     uint8_t action;
-    uint8_t incoming;
-    const char *ibuf;
     uint8_t ack_code[4];
-    uint8_t setup_result;
 
     screen_init();
 
@@ -401,61 +503,31 @@ int main(void) {
         config_save(host_buf);
     }
 
-    /* Connect loop — retries on failure */
-    while (!do_connect()) {
-        cgetc();
-        show_setup_screen(host_buf, 0);
-        config_save(host_buf);
-    }
-
-    last_poll = clock();
+    connect_until_ok();
+    last_poll = serial_ticks();
 
     /* ---- Main loop ---- */
     while (1) {
-        /* Check for push notifications */
-        incoming = mesh_process_incoming();
-        if (incoming & 0x01) {
-            drain_messages();
+        /* Handle whatever the radio sent; fetch messages when it says
+           there are some, and every few seconds regardless */
+        if ((mesh_process_incoming() & 0x01) ||
+            (uint16_t)(serial_ticks() - last_poll) >= POLL_INTERVAL) {
+            mesh_sync();
+            last_poll = serial_ticks();
         }
-        /* Process any buffered acks (from mesh_process_incoming or cmd_wait) */
+
+        /* Delivery confirmations (collected by any protocol call) */
         while (mesh_next_ack(ack_code)) {
             pending_confirm_ack(ack_code);
         }
+        pending_check_timeouts();
 
         /* Handle keyboard */
         action = input_poll();
 
         switch (action) {
             case INPUT_SUBMIT:
-                ibuf = input_buf();
-                if (*ibuf) {
-                    if (dm_mode && mesh_num_contacts > 0) {
-                        mesh_send_dm(current_contact, ibuf, ack_code);
-                        screen_add_message_ch(dm_buf_for(current_contact),
-                                              "Me", ibuf, COL_PENDING, 1);
-                        pending_add(dm_buf_for(current_contact), 1, ack_code);
-                    } else {
-                        /* Prepend @[name] if mention is active */
-                        if (input_mention()) {
-                            char send_buf[MSG_TEXT_LEN + 1];
-                            strcpy(send_buf, "@[");
-                            strncat(send_buf, input_mention(),
-                                    MSG_TEXT_LEN - 4);
-                            strcat(send_buf, "] ");
-                            strncat(send_buf, ibuf,
-                                    MSG_TEXT_LEN - strlen(send_buf));
-                            send_buf[MSG_TEXT_LEN] = '\0';
-                            mesh_send(current_ch, send_buf, ack_code);
-                            screen_add_message_ch(current_ch, "Me", send_buf,
-                                                  COL_PENDING, 1);
-                        } else {
-                            mesh_send(current_ch, ibuf, ack_code);
-                            screen_add_message_ch(current_ch, "Me", ibuf,
-                                                  COL_PENDING, 1);
-                        }
-                    }
-                }
-                input_clear();
+                submit();
                 break;
 
             case INPUT_UP:
@@ -466,106 +538,62 @@ int main(void) {
                 if (!dm_mode) mention_cycle(1);
                 break;
 
-            case INPUT_NEXT_CH:
-                next_channel();
-                dm_mode = 0;
-                mention_sel = 0;
-                input_set_mention(0);
-                screen_set_channel(current_ch);
-                update_status();
+            case INPUT_PAGE_UP:
+                screen_scroll(1);
                 break;
 
-            case INPUT_PREV_CH:
-                prev_channel();
-                dm_mode = 0;
-                mention_sel = 0;
-                input_set_mention(0);
-                screen_set_channel(current_ch);
-                update_status();
+            case INPUT_PAGE_DOWN:
+                screen_scroll(-1);
                 break;
 
-            case INPUT_NEXT_CONTACT:
-                if (mesh_num_contacts > 0) {
-                    current_contact = (current_contact + 1) % mesh_num_contacts;
-                    dm_mode = 1;
-                    mention_sel = 0;
-                    input_set_mention(0);
-                    screen_set_channel(dm_buf_for(current_contact));
-                    update_status();
-                }
-                break;
-
-            case INPUT_PREV_CONTACT:
-                if (mesh_num_contacts > 0) {
-                    current_contact = (current_contact + mesh_num_contacts - 1)
-                                      % mesh_num_contacts;
-                    dm_mode = 1;
-                    screen_set_channel(dm_buf_for(current_contact));
-                    update_status();
-                }
+            case INPUT_NEXT_UNREAD:
+                next_unread();
                 break;
 
             case INPUT_SETTINGS:
-                setup_result = show_setup_screen(host_buf, 1);
-                if (setup_result == 0) {
-                    /* User confirmed — save, disconnect, reconnect */
-                    config_save(host_buf);
+                action = edit_host(1);
+                if (action == 0) {
+                    /* Confirmed — disconnect and connect again */
                     serial_hangup();
-                    while (!do_connect()) {
-                        cgetc();
-                        show_setup_screen(host_buf, 0);
-                        config_save(host_buf);
-                    }
+                    connect_until_ok();
                 } else {
-                    /* User pressed nav key — restore screen UI.
-                       Channel buffers are in RAM and untouched by clrscr,
-                       so just redraw the chrome and refresh the display. */
+                    /* Cancelled with a nav key — put the chat screen back.
+                       The message log is untouched by the setup screen. */
                     screen_init();
-                    if (setup_result == INPUT_NEXT_CH) {
-                        next_channel();
-                        dm_mode = 0;
-                    } else if (setup_result == INPUT_PREV_CH) {
-                        prev_channel();
-                        dm_mode = 0;
-                    } else if (setup_result == INPUT_NEXT_CONTACT &&
-                               mesh_num_contacts > 0) {
-                        current_contact = (current_contact + 1) % mesh_num_contacts;
-                        dm_mode = 1;
-                    } else if (setup_result == INPUT_PREV_CONTACT &&
-                               mesh_num_contacts > 0) {
-                        current_contact = (current_contact + mesh_num_contacts - 1)
-                                          % mesh_num_contacts;
-                        dm_mode = 1;
-                    }
-                    if (dm_mode) {
-                        screen_set_channel(dm_buf_for(current_contact));
-                    } else {
-                        screen_set_channel(current_ch);
-                    }
-                    update_status();
-                    input_init();
+                    navigate(action);
+                    show_conversation();
+                    input_redraw();
                 }
-                last_poll = clock();
+                last_poll = serial_ticks();
+                break;
+
+            default:
+                if (navigate(action)) show_conversation();
                 break;
         }
 
-        /* Periodic poll */
-        if (clock() - last_poll >= POLL_INTERVAL) {
-            last_poll = clock();
-            drain_messages();
+        if (got_message) {
+            got_message = 0;
+            beep();
         }
+        if (screen_unread_count() != shown_unread) {
+            update_status();
+        }
+        screen_refresh();
 
         /* Detect connection loss and auto-reconnect */
         if (mesh_fail_count >= MESH_FAIL_THRESHOLD) {
-            screen_system_msg("Connection lost. Reconnecting...");
+            if (!link_down) {
+                link_down = 1;
+                screen_system_msg("Connection lost. Reconnecting...");
+            }
             if (mesh_reconnect(host_buf, companion_name)) {
+                link_down = 0;
                 screen_system_msg("Reconnected!");
                 update_status();
-                drain_messages();
-            } else {
-                screen_system_msg("Reconnect failed. Retrying...");
+                mesh_sync();
             }
-            last_poll = clock();
+            last_poll = serial_ticks();
         }
     }
 
