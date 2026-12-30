@@ -1,5 +1,8 @@
 name: Build
 
+# This repository only allows local actions, so the workflow uses plain
+# shell steps (git, apt, gh) instead of marketplace actions.
+
 on:
   push:
     branches: [main]
@@ -14,7 +17,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the source
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
 
       - name: Install cc65 and VICE (for c1541)
         run: |
@@ -27,17 +35,12 @@ jobs:
       - name: Build program and disk image
         run: make d64
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: meshcore64
-          path: |
-            build/meshcore64.prg
-            build/meshcore64.d64
-
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            build/meshcore64.prg
-            build/meshcore64.d64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          gh release upload "${GITHUB_REF_NAME}" --clobber \
+            build/meshcore64.prg build/meshcore64.d64
